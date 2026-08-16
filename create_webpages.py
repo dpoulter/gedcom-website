@@ -1,158 +1,313 @@
-import mysql.connector
-import re
+"""Generate one web page per individual from the gedcom_website database.
 
-# Function to sanitize a string for use as a filename
-def sanitize_filename(filename):
-    # Remove spaces and replace with underscores
-    sanitized = re.sub(r'\s+', '_', filename)
-    # Remove leading and trailing quotes
+Every link is built with page_filename(), the same helper that names the file
+being written, so a link and its target can never drift apart.
+"""
+
+import argparse
+import html
+import logging
+import os
+import re
+import sys
+from urllib.parse import quote
+
+import mysql.connector
+
+LOG = logging.getLogger('create_webpages')
+
+BOOTSTRAP_CSS = (
+    'https://stackpath.bootstrapcdn.com/bootstrap/4.6.2/css/bootstrap.min.css'
+)
+JQUERY_JS = 'https://ajax.googleapis.com/ajax/libs/jquery/3.3.1/jquery.min.js'
+
+
+def sanitize_filename(value):
+    """Reduce a name to characters that are safe in a filename."""
+    sanitized = re.sub(r'\s+', '_', value or '')
     sanitized = sanitized.strip("'")
-    # Remove any remaining special characters
-    sanitized = re.sub(r"[^\w.-]", "", sanitized)
+    sanitized = re.sub(r'[^\w.-]', '', sanitized)
     return sanitized
 
-# Function to generate web pages for each individual
-def generate_web_pages(filepath, output_directory):
+
+def page_filename(individual_id, given_name, surname):
+    """The file name for an individual's page.
+
+    Used both to write the file and to link to it. The two used to be built
+    separately, which left every parent and spouse link pointing at a file
+    that was never written.
+    """
+    return 'P{}_{}_{}.html'.format(
+        sanitize_filename(individual_id),
+        sanitize_filename(given_name),
+        sanitize_filename(surname),
+    )
+
+
+def full_name(person):
+    """'Given Surname', collapsed if either half is missing."""
+    if person is None:
+        return ''
+    return ' '.join(part for part in (person['given_name'], person['surname'])
+                    if part).strip()
+
+
+def link_to(person):
+    """An escaped anchor pointing at that individual's page."""
+    if person is None:
+        return ''
+    href = quote(page_filename(
+        person['individual_id'], person['given_name'], person['surname']))
+    return '<a href="{}">{}</a>'.format(href, html.escape(full_name(person)))
+
+
+def fetch_all(cursor):
+    """Read the whole tree in four queries rather than per individual."""
+    # Columns are qualified: individuals and Children both used to expose
+    # FatherID/MotherID, which made the joined select ambiguous.
+    cursor.execute(
+        'SELECT Individual_ID, given_Name, surname, Birth_Date, Death_Date '
+        'FROM individuals'
+    )
+    individuals = {}
+    for individual_id, given_name, surname, birth, death in cursor.fetchall():
+        individuals[individual_id] = {
+            'individual_id': individual_id,
+            'given_name': given_name or '',
+            'surname': surname or '',
+            'birth_date': birth or '',
+            'death_date': death or '',
+        }
+
+    cursor.execute(
+        'SELECT Children.ChildID, Children.FatherID, Children.MotherID '
+        'FROM Children'
+    )
+    parents = {}
+    children_of = {}
+    for child_id, father_id, mother_id in cursor.fetchall():
+        parents[child_id] = (father_id, mother_id)
+        for parent_id in (father_id, mother_id):
+            if parent_id is None:
+                continue
+            children_of.setdefault(parent_id, [])
+            if child_id not in children_of[parent_id]:
+                children_of[parent_id].append(child_id)
+
+    cursor.execute(
+        'SELECT IndividualID, SpouseID, MarriageDate, DivorceDate '
+        'FROM Relationships'
+    )
+    spouses = {}
+    for individual_id, spouse_id, marriage_date, divorce_date in cursor.fetchall():
+        spouses.setdefault(individual_id, []).append({
+            'spouse_id': spouse_id,
+            'marriage_date': marriage_date or '',
+            'divorce_date': divorce_date or '',
+        })
+
+    return individuals, parents, children_of, spouses
+
+
+def render_header(person):
+    name = html.escape(full_name(person))
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{name} - Ancestry</title>
+<link rel="stylesheet" href="{css}">
+<script src="{js}"></script>
+</head>
+<body>
+<div id="header"></div>
+<script>$(function(){{$("#header").load("header.html");}});</script>
+<div class="container">
+<div class="jumbotron" style="background-color:#e7f1f4">
+<div class="row">
+<div class="col-sm-2"></div>
+<div class="col-sm-4">
+<div class="row"><h3>{name}</h3></div>
+<div class="row">b. {birth}</div>
+<div class="row">d. {death}</div>
+</div>
+<div class="col-sm-2"></div>
+<div class="col-sm-2"></div>
+<div class="col-sm-2"></div>
+</div>
+</div>
+""".format(
+        name=name,
+        birth=html.escape(person['birth_date']),
+        death=html.escape(person['death_date']),
+        css=BOOTSTRAP_CSS,
+        js=JQUERY_JS,
+    )
+
+
+def render_birth(person, father, mother):
+    name = html.escape(full_name(person))
+    birth = html.escape(person['birth_date'])
+    born = '{} was born {}'.format(name, birth) if birth else '{} was born'.format(name)
+
+    if father and mother:
+        return '<p>{} to {} and {}.</p>\n'.format(
+            born, link_to(father), link_to(mother))
+    if father:
+        return '<p>{} to {}.</p>\n'.format(born, link_to(father))
+    if mother:
+        return '<p>{} to {}.</p>\n'.format(born, link_to(mother))
+    return '<p>{}.</p>\n'.format(born)
+
+
+def render_marriages(person, marriages, individuals):
+    """A sentence per marriage; genealogies routinely have more than one."""
+    name = html.escape(full_name(person))
+    if not marriages:
+        return '<p>{} did not get married.</p>\n'.format(name)
+
+    lines = []
+    for marriage in marriages:
+        spouse = individuals[marriage['spouse_id']]
+        sentence = '{} married {}'.format(name, link_to(spouse))
+        if marriage['marriage_date']:
+            sentence += ' {}'.format(html.escape(marriage['marriage_date']))
+        sentence += '.'
+        if marriage['divorce_date']:
+            sentence += ' They divorced {}.'.format(
+                html.escape(marriage['divorce_date']))
+        lines.append('<p>{}</p>\n'.format(sentence))
+    return ''.join(lines)
+
+
+def render_children(person, marriages, children_of, parents, individuals):
+    """List children, grouped by the other parent where one is known."""
+    all_children = children_of.get(person['individual_id'], [])
+    if not all_children:
+        if marriages:
+            return '<p>They had no children.</p>\n'
+        return '<p>{} had no children.</p>\n'.format(
+            html.escape(full_name(person)))
+
+    spouse_ids = {m['spouse_id'] for m in marriages}
+    sections = []
+    listed = set()
+
+    for spouse_id in sorted(spouse_ids, key=lambda value: value or ''):
+        shared = [
+            child_id for child_id in all_children
+            if spouse_id in parents.get(child_id, (None, None))
+        ]
+        if not shared:
+            continue
+        listed.update(shared)
+        spouse = individuals.get(spouse_id)
+        sections.append(render_child_list(
+            'They had {} with {}'.format(
+                describe_count(len(shared)), html.escape(full_name(spouse))),
+            shared, individuals))
+
+    # Children whose other parent is unknown, or who predate any recorded
+    # marriage. Previously these were dropped entirely: the query required a
+    # spouse, so an unmarried parent always read "had no children".
+    remaining = [child_id for child_id in all_children if child_id not in listed]
+    if remaining:
+        sections.append(render_child_list(
+            '{} had {}'.format(html.escape(full_name(person)),
+                               describe_count(len(remaining))),
+            remaining, individuals))
+
+    return ''.join(sections)
+
+
+def describe_count(count):
+    return '1 child' if count == 1 else '{} children'.format(count)
+
+
+def render_child_list(heading, child_ids, individuals):
+    items = []
+    for child_id in child_ids:
+        child = individuals.get(child_id)
+        items.append('<li>{}</li>'.format(
+            link_to(child) if child else html.escape(child_id)))
+    return '<p>{}:</p>\n<ul>{}</ul>\n'.format(heading, ''.join(items))
+
+
+def build_page(person, individuals, parents, children_of, spouses):
+    father_id, mother_id = parents.get(person['individual_id'], (None, None))
+    # Only marriages whose spouse we can actually name are worth rendering.
+    marriages = [marriage
+                 for marriage in spouses.get(person['individual_id'], [])
+                 if marriage['spouse_id'] in individuals]
+
+    page = render_header(person)
+    page += render_birth(person,
+                         individuals.get(father_id),
+                         individuals.get(mother_id))
+    page += render_marriages(person, marriages, individuals)
+    page += render_children(person, marriages, children_of, parents, individuals)
+    page += '</div>\n</body>\n</html>\n'
+    return page
+
+
+def generate_web_pages(output_directory, config):
+    os.makedirs(output_directory, exist_ok=True)
+
+    db = mysql.connector.connect(**config)
     try:
-        # Connect to the MySQL database
-        db = mysql.connector.connect(
-            host='localhost',
-            user='mysql',
-            password='password',
-            database='gedcom_website'
-        )
-        cursor = db.cursor()
-
-        # Retrieve all individuals from the database
-        cursor.execute("SELECT individual_id, given_name, surname, birth_date, death_date, FatherID AS father_id, MotherID AS mother_id FROM individuals LEFT JOIN children ON individuals.individual_id=children.ChildID")
-        individuals = cursor.fetchall()
-        print ('10')
-        # Generate web page for each individual
-        for individual in individuals:
-            individual_id, given_name, surname, birth_date, death_date, father_id, mother_id = individual
-
-            # Retrieve father's name
-            father_name = ""
-            if father_id is not None:
-                cursor.execute("SELECT Given_Name FROM individuals WHERE Individual_ID=%s", (father_id,))
-                father_result = cursor.fetchone()
-                if father_result:
-                    father_name = father_result[0]
-            print ('20')
-            # Retrieve mother's name
-            mother_name = ""
-            if mother_id is not None:
-                cursor.execute("SELECT Given_Name FROM individuals WHERE Individual_ID=%s", (mother_id,))
-                mother_result = cursor.fetchone()
-                if mother_result:
-                    mother_name = mother_result[0]
-            print ('30')
-            
-            # Initialize spouse_name
-            spouse_id=""
-            spouse_name = ""
-            marriage_date=""
-            children_names=""
-
-            
-
-            # Generate the web page content
-            page_content = f"""<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<title>Ancestry</title>\n
-            <script src=\"https://ajax.googleapis.com/ajax/libs/jquery/3.3.1/jquery.min.js\"></script>\n
-            </head>\n
-            <body>\n
-            <div id="header"></div><script>$(function(){{$("\#header").load("header.html");}});</script><div class="container">
-            <div id=\"header\"></div><div class=\"container\">\n<div class=\"jumbotron\" style=\"background-color:#e7f1f4\"><div class=\"row\"><div class=\"col-sm-2\"></div><div class=\"col-sm-4\"><div class=\"row\"><h3>{given_name} {surname}</h3></div>\n<div class=\"row\">b. {birth_date}</div>\n<div class=\"row\">d. {death_date}</div>\n</div>\n<div class=\"col-sm-2\"></div>\n<div class=\"col-sm-2\"></div>\n<div class=\"col-sm-2\"></div></div></div>"""
-
-            if father_name and mother_name:
-                page_content += f"""{given_name} {surname} was born {birth_date} to 
-                <a href=\"P{father_id}_{father_name}.html\">{father_name}</a> and 
-                <a href=\"P{mother_id}_{mother_name}.html\">{mother_name}</a></br>\n"""
-            elif father_name:
-                page_content += f"""{given_name} {surname} was born {birth_date} to 
-                <a href=\"P{father_id}_{father_name}.html\">{father_name}</a></br>\n"""
-            elif mother_name:
-                page_content += f"""{given_name} {surname} was born {birth_date} to 
-                <a href=\"P{mother_id}_{mother_name}.html\">{mother_name}</a></br>\n"""
-            else:
-                page_content += f"""{given_name} {surname} was born {birth_date}.</br>\n"""
-
-            print ('100')
-            # Retrieve spouse's name and marriage date
-            cursor.execute("SELECT individuals.Given_Name, Relationships.MarriageDate, Relationships.SpouseID "
-                           "FROM Relationships "
-                           "JOIN individuals ON individuals.Individual_ID=Relationships.SpouseID "
-                           "WHERE Relationships.IndividualID=%s", (individual_id,))
-            spouse_result = cursor.fetchone()
-            print ('110')
-            if spouse_result:
-                spouse_name = spouse_result[0]
-                spouse_id = spouse_result[2]
-                marriage_date = spouse_result[1] if spouse_result[1] is not None else ""
-                page_content += f" {given_name} {surname} married <a href=\"P{individual_id}_{spouse_name}.html\">{spouse_name}</a> {marriage_date}.</br>\n"
-            else:
-                page_content += f" {given_name} {surname} did not get married.</br>\n"
-            print ('120')
-           
-           
-           # Consume unread results (if any)
-            cursor.fetchall()
-            # Retrieve children's names
-            cursor.execute("SELECT individuals.Given_Name FROM children "
-                        "JOIN individuals ON individuals.Individual_ID=children.ChildID "
-                        "WHERE (children.FatherID=%s OR children.MotherID=%s )"
-                        "AND (children.FatherID=%s OR children.MotherID=%s )", (individual_id, individual_id,spouse_id, spouse_id))
-            children_results = cursor.fetchall()
-            if children_results:
-                children_names = [child[0] for child in children_results]
-            print ('125')
-
-           # Check if there are children and generate the children list
-            if children_names:
-                if spouse_result:
-                    page_content += f"They had {len(children_names)} children: </br><ul>"
-                else:
-                    page_content += f" {given_name} {surname} had {len(children_names)} children: </br><ul>"
-                for child in children_names:
-                    page_content += f"<li>{child}</li>"
-                page_content += "</ul>"
-            else:
-                if spouse_result:    
-                    page_content += "They had no children."
-                else:    
-                    page_content += f" {given_name} {surname} had no children."      
-            print ('130')
-            
-            # Close the HTML tags
-            page_content += "</div></div></body></html>"
-
-            # Sanitize the filename
-            filename = f"P{individual_id}_{sanitize_filename(given_name)}_{sanitize_filename(surname)}.html"
-
-            # Write the page_content to a separate HTML file
-            filepath = output_directory + "/" + filename
-            with open(filepath, 'w') as file:
-                file.write(page_content)
-
-        # Commit the changes to the database
-        db.commit()
-
-    except Exception as e:
-        # Rollback the database changes in case of any errors
-        db.rollback()
-        print("An error occurred. Database changes have been rolled back.")
-        print("Error message:", str(e))
-
+        # A buffered cursor reads each result set fully, so the nested reads
+        # below cannot trip over "Unread result found".
+        cursor = db.cursor(buffered=True)
+        try:
+            individuals, parents, children_of, spouses = fetch_all(cursor)
+        finally:
+            cursor.close()
     finally:
-        # Close the database connection
-        cursor.close()
         db.close()
 
-def main():
-    filepath = '/workspaces/gedcom-website/Dale_Poulter_Family_Tree_151120.ged'  # Replace with the actual file path
-    output_directory = '/workspaces/gedcom-website/html'  # Replace with the actual output directory
+    for person in individuals.values():
+        page = build_page(person, individuals, parents, children_of, spouses)
+        filename = page_filename(
+            person['individual_id'], person['given_name'], person['surname'])
+        with open(os.path.join(output_directory, filename), 'w',
+                  encoding='utf-8') as handle:
+            handle.write(page)
 
-    generate_web_pages(filepath, output_directory)
+    LOG.info('wrote %d pages to %s', len(individuals), output_directory)
+    return len(individuals)
+
+
+def database_config(args):
+    """Database settings, from the environment with command line overrides."""
+    return {
+        'host': args.host or os.environ.get('GEDCOM_DB_HOST', 'localhost'),
+        'user': args.user or os.environ.get('GEDCOM_DB_USER', 'mysql'),
+        'password': args.password or os.environ.get('GEDCOM_DB_PASSWORD', ''),
+        'database': (args.database
+                     or os.environ.get('GEDCOM_DB_NAME', 'gedcom_website')),
+    }
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description='Generate a web page for each individual in the database.')
+    parser.add_argument('output_directory', nargs='?', default='html',
+                        help='directory to write pages into (default: html)')
+    parser.add_argument('--host', help='MySQL host [$GEDCOM_DB_HOST]')
+    parser.add_argument('--user', help='MySQL user [$GEDCOM_DB_USER]')
+    parser.add_argument('--password',
+                        help='MySQL password [$GEDCOM_DB_PASSWORD]')
+    parser.add_argument('--database', help='MySQL database [$GEDCOM_DB_NAME]')
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
+    generate_web_pages(args.output_directory, database_config(args))
+    return 0
+
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
